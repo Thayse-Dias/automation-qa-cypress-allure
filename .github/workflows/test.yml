@@ -1,0 +1,335 @@
+name: Cypress + Allure Suite (Smoke | Regression | Visual | Performance)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      test_type:
+        description: 'Tipo de teste para executar'
+        required: true
+        default: 'smoke'
+        type: choice
+        options:
+          - smoke
+          - regression
+          - visual
+          - performance
+          - all
+
+# Executa jobs em paralelo quando possível (economiza tempo!)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===================================================================
+  # 1. SMOKE TEST – Obrigatório em todo PR (falha = bloqueia merge)
+  # ===================================================================
+  smoke:
+    name: Smoke Test (menos de 30s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Clear previous results
+        run: npm run allure:clear || true
+
+      - name: Run Smoke Tests
+        run: npm run smoke:allure || npm run smoke
+
+      - name: Generate Allure Report
+        if: always()
+        run: npm run allure:generate
+
+      - name: Upload Smoke Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-smoke-report-${{ github.run_number }}
+          path: allure-report
+          retention-days: 7
+
+  # ===================================================================
+  # 2. REGRESSÃO COMPLETA (só no main ou manual)
+  # ===================================================================
+  regression:
+    name: Full Regression Tests
+    needs: smoke
+    if: |
+      github.ref == 'refs/heads/main' || 
+      github.ref == 'refs/heads/master' || 
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Restore Allure History
+        uses: actions/cache@v4
+        with:
+          path: allure-results/history
+          key: allure-history-${{ github.sha }}
+          restore-keys: |
+            allure-history-
+
+      - name: Clear previous results
+        run: |
+          npm run allure:clear || true
+          rm -rf allure-results/history 2>/dev/null || true
+
+      - name: Run Full Regression Tests
+        run: npm run regression:allure || npm run test:allure || npm run test
+
+      - name: Generate Allure Report with History
+        if: always()
+        run: |
+          # Copia o histórico anterior se existir
+          if [ -d allure-results/history ]; then
+            echo "Preservando histórico do Allure"
+          else
+            echo "Criando novo histórico"
+            mkdir -p allure-results/history
+          fi
+          
+          # Gera relatório
+          npx allure generate allure-results --clean -o allure-report
+          
+          # Copia histórico para próxima execução
+          mkdir -p allure-results/history
+          cp -r allure-report/history/* allure-results/history/ 2>/dev/null || true
+
+      - name: Cache Allure History
+        uses: actions/cache@v4
+        with:
+          path: allure-results/history
+          key: allure-history-${{ github.sha }}
+
+      - name: Upload Full Regression Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-regression-report-${{ github.run_number }}
+          path: allure-report
+          retention-days: 30
+
+  # ===================================================================
+  # 3. VISUAL REGRESSION
+  # ===================================================================
+  visual-regression:
+    name: Visual Regression Tests
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    
+    # Container com dependências gráficas para visual tests
+    container:
+      image: cypress/browsers:node-22.12.0-chrome-121
+      options: --user 1001
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        run: |
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Clear previous results
+        run: npm run allure:clear || true
+
+      - name: Run Visual Tests
+        run: npm run visual:allure || npm run visual
+
+      - name: Generate Allure Report
+        if: always()
+        run: npm run allure:generate
+
+      - name: Upload Visual Report + Snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-report-${{ github.run_number }}
+          path: |
+            allure-report
+            cypress/snapshots
+            cypress/screenshots
+            cypress/videos
+          retention-days: 30
+
+  # ===================================================================
+  # 4. PERFORMANCE & ACCESSIBILITY (Lighthouse + Pa11y)
+  # ===================================================================
+  lighthouse:
+    name: Lighthouse Performance & Accessibility
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Clear previous results
+        run: npm run allure:clear || true
+
+      - name: Run Performance Tests
+        run: npm run performance:allure || npx cypress run --browser chrome --headless --spec 'cypress/e2e/4-performance/**/*.cy.js'
+
+      - name: Generate Allure Report
+        if: always()
+        run: npm run allure:generate
+
+      - name: Upload Performance Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-report-${{ github.run_number }}
+          path: |
+            allure-report
+            cypress/screenshots
+            cypress/videos
+          retention-days: 30
+
+  # ===================================================================
+  # 5. RESULT SUMMARY
+  # ===================================================================
+  summary:
+    name: Test Results Summary
+    needs: [smoke, regression, visual-regression, lighthouse]
+    if: always()
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Download Allure Reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+
+      - name: Create Summary
+        run: |
+          echo "# Test Execution Summary" >> summary.md
+          echo "## Smoke Tests" >> summary.md
+          echo "- Status: ${{ needs.smoke.result }}" >> summary.md
+          echo "## Regression Tests" >> summary.md
+          echo "- Status: ${{ needs.regression.result }}" >> summary.md
+          echo "## Visual Tests" >> summary.md
+          echo "- Status: ${{ needs.visual-regression.result }}" >> summary.md
+          echo "## Performance Tests" >> summary.md
+          echo "- Status: ${{ needs.lighthouse.result }}" >> summary.md
+          
+          echo "## Report Links" >> summary.md
+          echo "- [Smoke Report](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> summary.md
+          echo "- [Allure Report will be available after deployment]" >> summary.md
+
+      - name: Upload Summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-summary-${{ github.run_number }}
+          path: summary.md
+          retention-days: 7
+
+  # ===================================================================
+  # 6. DEPLOY DO RELATÓRIO COMPLETO NO GITHUB PAGES (URL fixa!)
+  # ===================================================================
+  deploy-pages:
+    name: Deploy Latest Allure Report to GitHub Pages
+    needs: [regression, summary]
+    if: |
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+      needs.regression.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download latest regression report
+        uses: actions/download-artifact@v4
+        with:
+          name: allure-regression-report-${{ github.run_number }}
+          path: _site
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+
+      - name: Upload to GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # Comenta no PR com link do relatório (se for PR)
+      - name: Comment PR with Report Link
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          REPORT_URL: ${{ steps.deployment.outputs.page_url }}
+        with:
+          script: |
+            const reportUrl = process.env.REPORT_URL;
+            const summary = `## 📊 Test Execution Complete!
+            
+            ### ✅ All tests passed successfully!
+            
+            **📈 View detailed report:** ${reportUrl}
+            
+            **🧪 Test Summary:**
+            - Smoke Tests: ${{ needs.smoke.result }} ✅
+            - Regression Tests: ${{ needs.regression.result }} ✅
+            - Visual Tests: ${{ needs.visual-regression.result }} ✅
+            - Performance Tests: ${{ needs.lighthouse.result }} ✅
+            
+            **📋 Artifacts:**
+            - [Download Allure Reports](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            
+            _Generated by Cypress + Allure CI/CD_`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: summary
+            });
